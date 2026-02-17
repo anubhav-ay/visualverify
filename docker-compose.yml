@@ -1,0 +1,144 @@
+version: '3.9'
+
+services:
+
+  # ── FastAPI Gateway ─────────────────────────────────────────────────
+  api:
+    build: .
+    container_name: visualverify_api
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    environment:
+      POSTGRES_URL: postgresql+asyncpg://user:password@postgres:5432/verifydb
+      REDIS_URL: redis://redis:6379/0
+      BROKER_URL: amqp://guest:guest@rabbitmq:5672//
+      RESULT_BACKEND: redis://redis:6379/1
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: 6333
+      DEBUG: "true"
+    env_file:
+      - .env
+    volumes:
+      - .:/app
+      - /tmp:/tmp
+    restart: on-failure
+
+  # ── Celery Worker (default queue) ──────────────────────────────────
+  worker:
+    build: .
+    container_name: visualverify_worker
+    command: celery -A workers.celery_app worker -Q default,high -c 4 --loglevel=info
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    environment:
+      POSTGRES_URL: postgresql+asyncpg://user:password@postgres:5432/verifydb
+      REDIS_URL: redis://redis:6379/0
+      BROKER_URL: amqp://guest:guest@rabbitmq:5672//
+      RESULT_BACKEND: redis://redis:6379/1
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: 6333
+    env_file:
+      - .env
+    volumes:
+      - .:/app
+      - /tmp:/tmp
+    restart: on-failure
+    deploy:
+      replicas: 2
+
+  # ── Celery Flower (monitoring dashboard) ───────────────────────────
+  flower:
+    build: .
+    container_name: visualverify_flower
+    command: celery -A workers.celery_app flower --port=5555 --broker=amqp://guest:guest@rabbitmq:5672//
+    ports:
+      - "5555:5555"
+    depends_on:
+      - rabbitmq
+      - redis
+    environment:
+      BROKER_URL: amqp://guest:guest@rabbitmq:5672//
+      RESULT_BACKEND: redis://redis:6379/1
+    restart: on-failure
+
+  # ── PostgreSQL 16 ──────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: visualverify_postgres
+    environment:
+      POSTGRES_DB: verifydb
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d verifydb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # ── Redis 7 ────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: visualverify_redis
+    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru --save ""
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # ── RabbitMQ 3.12 ─────────────────────────────────────────────────
+  rabbitmq:
+    image: rabbitmq:3.12-management-alpine
+    container_name: visualverify_rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"    # management UI: http://localhost:15672 (guest/guest)
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    restart: unless-stopped
+
+  # ── Qdrant Vector DB ───────────────────────────────────────────────
+  qdrant:
+    image: qdrant/qdrant:v1.9.2
+    container_name: visualverify_qdrant
+    ports:
+      - "6333:6333"     # REST API
+      - "6334:6334"     # gRPC
+    volumes:
+      - qdrant_storage:/qdrant/storage
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  qdrant_storage:
